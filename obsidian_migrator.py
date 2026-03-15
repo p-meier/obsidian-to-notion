@@ -102,6 +102,7 @@ class ObsidianToNotionMigrator:
         self.uploaded_files: Dict[str, str] = {}  # hash -> upload_id
         self.failed_files: List[str] = []
         self.processed_files: Set[str] = set()
+        self.page_id_by_title: Dict[str, str] = {}  # title -> page_id for wiki links
         self.session = self._setup_session()
         
         # Validate configuration
@@ -222,14 +223,18 @@ class ObsidianToNotionMigrator:
         normalized = language.lower().strip()
         return language_map.get(normalized, normalized if normalized else "plain text")
     
-    def _parse_list_item_content(self, text: str, asset_mapping: Dict[str, str]) -> Dict:
+    def _parse_list_item_content(self, text: str, asset_mapping: Dict[str, str], 
+                                 page_id_by_title: Optional[Dict[str, str]] = None) -> Dict:
         """Parse list item content that may contain both text and embeds"""
+        if page_id_by_title is None:
+            page_id_by_title = {}
+        
         # Check if the text contains embeds
         if '![[' in text:
             # For mixed content, extract the text part and use it as rich_text
             # Then add the embedded files as children
             text_only = re.sub(r'!\[\[[^\]]+\]\]', '', text).strip()
-            rich_text = self._parse_rich_text(text_only) if text_only else []
+            rich_text = self._parse_rich_text(text_only, page_id_by_title) if text_only else []
             
             # Create children for embedded files
             children = []
@@ -255,7 +260,7 @@ class ObsidianToNotionMigrator:
             return result
         else:
             # No embeds, just rich text
-            return {"rich_text": self._parse_rich_text(text)}
+            return {"rich_text": self._parse_rich_text(text, page_id_by_title)}
     
     def _scan_vault(self) -> List[MarkdownFile]:
         """Scan vault directory for Markdown files and extract metadata"""
@@ -708,8 +713,12 @@ class ObsidianToNotionMigrator:
         
         return upload_mapping
     
-    def _markdown_to_notion_blocks(self, content: str, asset_mapping: Dict[str, str]) -> List[Dict]:
+    def _markdown_to_notion_blocks(self, content: str, asset_mapping: Dict[str, str], 
+                                   page_id_by_title: Optional[Dict[str, str]] = None) -> List[Dict]:
         """Convert Markdown content to Notion blocks"""
+        if page_id_by_title is None:
+            page_id_by_title = {}
+        
         blocks = []
         lines = content.split('\n')
         
@@ -729,34 +738,43 @@ class ObsidianToNotionMigrator:
                 i += lines_consumed
                 continue
             
+            # Handle divider
+            if line in ["---", "***", "___"]:
+                blocks.append({
+                    "type": "divider",
+                    "divider": {}
+                })
+                i += 1
+                continue
+
             # Handle headings
             if line.startswith('#'):
-                blocks.append(self._create_heading_block(line))
+                blocks.append(self._create_heading_block(line, page_id_by_title))
                 i += 1
                 continue
             
             # Handle lists
             if line.startswith('- ') or line.startswith('* ') or re.match(r'^\d+\.', line):
-                list_blocks, lines_consumed = self._parse_list(lines[i:], asset_mapping)
+                list_blocks, lines_consumed = self._parse_list(lines[i:], asset_mapping, page_id_by_title)
                 blocks.extend(list_blocks)
                 i += lines_consumed
                 continue
             
             # Handle blockquotes
             if line.startswith('>'):
-                blocks.append(self._create_quote_block(line))
+                blocks.append(self._create_quote_block(line, page_id_by_title))
                 i += 1
                 continue
             
             # Handle file embeds
             if '![[' in line:
-                embed_blocks = self._process_embeds_in_line(line, asset_mapping)
+                embed_blocks = self._process_embeds_in_line(line, asset_mapping, page_id_by_title)
                 blocks.extend(embed_blocks)
                 i += 1
                 continue
             
             # Handle regular paragraphs
-            paragraph_block = self._create_paragraph_block(line)
+            paragraph_block = self._create_paragraph_block(line, page_id_by_title)
             blocks.append(paragraph_block)
             i += 1
         
@@ -790,8 +808,12 @@ class ObsidianToNotionMigrator:
             }
         }, lines_consumed
     
-    def _parse_list(self, lines: List[str], asset_mapping: Dict[str, str]) -> Tuple[List[Dict], int]:
+    def _parse_list(self, lines: List[str], asset_mapping: Dict[str, str], 
+                   page_id_by_title: Optional[Dict[str, str]] = None) -> Tuple[List[Dict], int]:
         """Parse a list and return list item blocks with proper nesting and number of lines consumed"""
+        if page_id_by_title is None:
+            page_id_by_title = {}
+        
         list_blocks = []
         lines_consumed = 0
         i = 0
@@ -813,12 +835,12 @@ class ObsidianToNotionMigrator:
                 list_item = {
                     "type": "bulleted_list_item",
                     "bulleted_list_item": {
-                        **self._parse_list_item_content(list_item_text, asset_mapping)
+                        **self._parse_list_item_content(list_item_text, asset_mapping, page_id_by_title)
                     }
                 }
                 
                 # Look ahead for nested items
-                children, child_lines = self._parse_nested_list_items(lines[i+1:], indent_level, asset_mapping)
+                children, child_lines = self._parse_nested_list_items(lines[i+1:], indent_level, asset_mapping, page_id_by_title)
                 if children:
                     list_item["bulleted_list_item"]["children"] = children
                 
@@ -833,12 +855,12 @@ class ObsidianToNotionMigrator:
                 list_item = {
                     "type": "numbered_list_item",
                     "numbered_list_item": {
-                        **self._parse_list_item_content(list_item_text, asset_mapping)
+                        **self._parse_list_item_content(list_item_text, asset_mapping, page_id_by_title)
                     }
                 }
                 
                 # Look ahead for nested items
-                children, child_lines = self._parse_nested_list_items(lines[i+1:], indent_level, asset_mapping)
+                children, child_lines = self._parse_nested_list_items(lines[i+1:], indent_level, asset_mapping, page_id_by_title)
                 if children:
                     list_item["numbered_list_item"]["children"] = children
                 
@@ -850,8 +872,12 @@ class ObsidianToNotionMigrator:
         
         return list_blocks, lines_consumed
     
-    def _parse_nested_list_items(self, lines: List[str], parent_indent: int, asset_mapping: Dict[str, str]) -> Tuple[List[Dict], int]:
+    def _parse_nested_list_items(self, lines: List[str], parent_indent: int, asset_mapping: Dict[str, str],
+                                 page_id_by_title: Optional[Dict[str, str]] = None) -> Tuple[List[Dict], int]:
         """Parse nested list items that are indented more than the parent"""
+        if page_id_by_title is None:
+            page_id_by_title = {}
+        
         nested_blocks = []
         lines_consumed = 0
         i = 0
@@ -878,12 +904,12 @@ class ObsidianToNotionMigrator:
                 list_item = {
                     "type": "bulleted_list_item",
                     "bulleted_list_item": {
-                        **self._parse_list_item_content(list_item_text, asset_mapping)
+                        **self._parse_list_item_content(list_item_text, asset_mapping, page_id_by_title)
                     }
                 }
                 
                 # Look for further nested items
-                children, child_lines = self._parse_nested_list_items(lines[i+1:], indent_level, asset_mapping)
+                children, child_lines = self._parse_nested_list_items(lines[i+1:], indent_level, asset_mapping, page_id_by_title)
                 if children:
                     list_item["bulleted_list_item"]["children"] = children
                 
@@ -898,12 +924,12 @@ class ObsidianToNotionMigrator:
                 list_item = {
                     "type": "numbered_list_item",
                     "numbered_list_item": {
-                        **self._parse_list_item_content(list_item_text, asset_mapping)
+                        **self._parse_list_item_content(list_item_text, asset_mapping, page_id_by_title)
                     }
                 }
                 
                 # Look for further nested items
-                children, child_lines = self._parse_nested_list_items(lines[i+1:], indent_level, asset_mapping)
+                children, child_lines = self._parse_nested_list_items(lines[i+1:], indent_level, asset_mapping, page_id_by_title)
                 if children:
                     list_item["numbered_list_item"]["children"] = children
                 
@@ -916,8 +942,12 @@ class ObsidianToNotionMigrator:
         
         return nested_blocks, lines_consumed
     
-    def _process_embeds_in_line(self, line: str, asset_mapping: Dict[str, str]) -> List[Dict]:
+    def _process_embeds_in_line(self, line: str, asset_mapping: Dict[str, str], 
+                                page_id_by_title: Optional[Dict[str, str]] = None) -> List[Dict]:
         """Process embedded files in a line and create appropriate blocks"""
+        if page_id_by_title is None:
+            page_id_by_title = {}
+        
         blocks = []
         
         # Split line by embeds
@@ -945,7 +975,7 @@ class ObsidianToNotionMigrator:
             else:
                 # Handle text content
                 if part.strip():
-                    text_block = self._create_paragraph_block(part.strip())
+                    text_block = self._create_paragraph_block(part.strip(), page_id_by_title)
                     blocks.append(text_block)
         
         return blocks
@@ -1003,9 +1033,9 @@ class ObsidianToNotionMigrator:
             }
         }
     
-    def _create_paragraph_block(self, text: str) -> Dict:
+    def _create_paragraph_block(self, text: str, page_id_by_title: Optional[Dict[str, str]] = None) -> Dict:
         """Create a paragraph block with rich text formatting"""
-        rich_text = self._parse_rich_text(text)
+        rich_text = self._parse_rich_text(text, page_id_by_title)
         return {
             "type": "paragraph",
             "paragraph": {
@@ -1013,13 +1043,39 @@ class ObsidianToNotionMigrator:
             }
         }
     
-    def _parse_rich_text(self, text: str) -> List[Dict]:
+    def _parse_rich_text(self, text: str, page_id_by_title: Optional[Dict[str, str]] = None) -> List[Dict]:
         """Parse text and convert formatting to Notion rich text"""
+        if page_id_by_title is None:
+            page_id_by_title = {}
+        
         if not text:
             return []
         
         # Find all formatting patterns and their positions
         patterns = []
+
+        # Find color patterns <font color="#ff0000">text</font>
+        for match in re.finditer(r'<font color="(#[0-9a-fA-F]{6})">(.*?)</font>', text):
+            color = match.group(1).lower()
+            content = match.group(2)
+
+            color_map = {
+                "#ff0000": "red",
+                "#00ff00": "green",
+                "#0000ff": "blue",
+                "#ffff00": "yellow",
+                "#ffa500": "orange"
+            }
+
+            notion_color = color_map.get(color, "default")
+            patterns.append((match.start(), match.end(), 'color', content, notion_color))
+        
+        # Find wiki link patterns [[Page Name]] or [[Page Name|Display Text]]
+        wiki_link_pattern = r'\[\[([^\]|]+)(?:\|([^\]]+))?\]\]'
+        for match in re.finditer(wiki_link_pattern, text):
+            page_title = match.group(1).strip()
+            display_text = match.group(2).strip() if match.group(2) else page_title
+            patterns.append((match.start(), match.end(), 'wiki_link', display_text, page_title))
         
         # Find bold patterns **text**
         for match in re.finditer(r'\*\*(.*?)\*\*', text):
@@ -1084,6 +1140,31 @@ class ObsidianToNotionMigrator:
                     "type": "text",
                     "text": {"content": pattern[3], "link": {"url": pattern[4]}}
                 })
+            elif pattern_type == 'color':
+                rich_text.append({
+                    "type": "text",
+                    "text": {"content": pattern[3]},
+                    "annotations": {"color": pattern[4]}
+                })
+            elif pattern_type == 'wiki_link':
+                display_text = pattern[3]
+                page_title = pattern[4]
+                page_id = page_id_by_title.get(page_title)
+                
+                if page_id:
+                    rich_text.append({
+                        "type": "mention",
+                        "mention": {
+                            "type": "page",
+                            "page": {"id": page_id}
+                        },
+                        "text": {"content": display_text}
+                    })
+                else:
+                    rich_text.append({
+                        "type": "text",
+                        "text": {"content": display_text}
+                    })
             
             current_pos = end
         
@@ -1098,7 +1179,7 @@ class ObsidianToNotionMigrator:
         
         return rich_text if rich_text else [{"type": "text", "text": {"content": text}}]
     
-    def _create_heading_block(self, line: str) -> Dict:
+    def _create_heading_block(self, line: str, page_id_by_title: Optional[Dict[str, str]] = None) -> Dict:
         """Create heading block based on markdown heading level"""
         if line.startswith('### '):
             heading_type = 'heading_3'
@@ -1110,30 +1191,23 @@ class ObsidianToNotionMigrator:
             heading_type = 'heading_1'
             text = line.lstrip('#').strip()
         
+        rich_text = self._parse_rich_text(text, page_id_by_title)
+        
         return {
             "type": heading_type,
             heading_type: {
-                "rich_text": [
-                    {
-                        "type": "text",
-                        "text": {"content": text}
-                    }
-                ]
+                "rich_text": rich_text
             }
         }
     
-    def _create_quote_block(self, line: str) -> Dict:
+    def _create_quote_block(self, line: str, page_id_by_title: Optional[Dict[str, str]] = None) -> Dict:
         """Create a quote block"""
         quote_text = line[1:].strip()
+        rich_text = self._parse_rich_text(quote_text, page_id_by_title)
         return {
             "type": "quote",
             "quote": {
-                "rich_text": [
-                    {
-                        "type": "text",
-                        "text": {"content": quote_text}
-                    }
-                ]
+                "rich_text": rich_text
             }
         }
     
@@ -1242,11 +1316,12 @@ class ObsidianToNotionMigrator:
             self.logger.error(f"Failed to append blocks to page {page_id}: {str(e)}")
             return False
     
-    def _migrate_single_file(self, markdown_file: MarkdownFile, asset_mapping: Dict[str, str]) -> Optional[str]:
+    def _migrate_single_file(self, markdown_file: MarkdownFile, asset_mapping: Dict[str, str], 
+                             page_id_by_title: Dict[str, str]) -> Optional[str]:
         """Migrate a single Markdown file to Notion database"""
         try:
-            # Convert to Notion blocks
-            blocks = self._markdown_to_notion_blocks(markdown_file.content, asset_mapping)
+            # Convert to Notion blocks (with wiki link resolution)
+            blocks = self._markdown_to_notion_blocks(markdown_file.content, asset_mapping, page_id_by_title)
             
             if self.config.dry_run:
                 self.logger.info(f"[DRY RUN] Would create database entry: {markdown_file.title} with {len(blocks)} blocks")
@@ -1256,6 +1331,8 @@ class ObsidianToNotionMigrator:
             page_id = self._create_database_entry(markdown_file, blocks)
             
             if page_id:
+                # Track page_id by title for wiki link resolution
+                self.page_id_by_title[markdown_file.title] = page_id
                 self.logger.info(f"Successfully migrated: {markdown_file.path.name} -> {page_id}")
                 return page_id
             else:
@@ -1266,6 +1343,51 @@ class ObsidianToNotionMigrator:
             self.logger.error(f"Failed to migrate {markdown_file.path}: {str(e)}")
             self.failed_files.append(str(markdown_file.path))
             return None
+    
+    def _create_page_placeholder(self, markdown_file: MarkdownFile) -> Optional[str]:
+        """Create a placeholder page with just title (for wiki link resolution)"""
+        try:
+            properties = {
+                "Name": {
+                    "title": [
+                        {
+                            "type": "text",
+                            "text": {"content": markdown_file.title}
+                        }
+                    ]
+                }
+            }
+            
+            entry_data = {
+                "parent": {"database_id": self.config.target_database_id},
+                "properties": properties
+            }
+            
+            page_response = self.notion.pages.create(**entry_data)
+            page_id = page_response["id"]
+            
+            return page_id
+            
+        except Exception as e:
+            self.logger.error(f"Failed to create placeholder for '{markdown_file.title}': {str(e)}")
+            return None
+    
+    def _update_page_with_content(self, page_id: str, blocks: List[Dict]) -> bool:
+        """Update a page with content blocks"""
+        try:
+            block_chunks = [blocks[i:i+100] for i in range(0, len(blocks), 100)]
+            
+            for chunk in block_chunks:
+                self.notion.blocks.children.append(
+                    block_id=page_id,
+                    children=chunk
+                )
+                time.sleep(DEFAULT_CONFIG['rate_limit_delay'])
+            
+            return True
+        except Exception as e:
+            self.logger.error(f"Failed to update page {page_id} with content: {str(e)}")
+            return False
     
     def migrate_vault(self) -> Dict[str, any]:
         """Main migration method - orchestrates the entire process"""
@@ -1305,20 +1427,47 @@ class ObsidianToNotionMigrator:
                     except ValueError:
                         pass  # Skip if not relative to vault root
             
-            # Phase 4: Migrate pages to database
-            self.logger.info("Phase 4: Creating database entries...")
+            # Phase 4a: Create placeholder pages for wiki link resolution
+            self.logger.info("Phase 4a: Creating placeholder pages...")
+            page_id_by_title = {}
+            
+            if self.config.dry_run:
+                for md_file in markdown_files:
+                    page_id_by_title[md_file.title] = f"dry-run-{md_file.title}"
+            else:
+                with tqdm(total=len(markdown_files), desc="Creating placeholders", unit="page") as pbar:
+                    for md_file in markdown_files:
+                        page_id = self._create_page_placeholder(md_file)
+                        if page_id:
+                            page_id_by_title[md_file.title] = page_id
+                        pbar.update(1)
+                        time.sleep(DEFAULT_CONFIG['rate_limit_delay'])
+            
+            self.page_id_by_title = page_id_by_title
+            
+            # Phase 4b: Update pages with content (wiki links now resolvable)
+            self.logger.info("Phase 4b: Adding content to pages...")
             migrated_pages = []
             
-            with tqdm(total=len(markdown_files), desc="Creating database entries", unit="entry") as pbar:
+            with tqdm(total=len(markdown_files), desc="Adding content", unit="page") as pbar:
                 for md_file in markdown_files:
-                    page_id = self._migrate_single_file(md_file, asset_mapping)
+                    page_id = page_id_by_title.get(md_file.title)
                     if page_id:
-                        migrated_pages.append({
-                            'source_file': str(md_file.path),
-                            'page_id': page_id,
-                            'title': md_file.title,
-                            'frontmatter': md_file.frontmatter
-                        })
+                        blocks = self._markdown_to_notion_blocks(md_file.content, asset_mapping, page_id_by_title)
+                        
+                        if not self.config.dry_run:
+                            success = self._update_page_with_content(page_id, blocks)
+                            if not success:
+                                self.failed_files.append(str(md_file.path))
+                                page_id = None
+                        
+                        if page_id:
+                            migrated_pages.append({
+                                'source_file': str(md_file.path),
+                                'page_id': page_id,
+                                'title': md_file.title,
+                                'frontmatter': md_file.frontmatter
+                            })
                     
                     pbar.update(1)
                     time.sleep(DEFAULT_CONFIG['rate_limit_delay'])
