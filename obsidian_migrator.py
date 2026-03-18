@@ -217,7 +217,9 @@ class ObsidianToNotionMigrator:
             'sh': 'shell',
             'bash': 'shell',
             'zsh': 'shell',
-            'fish': 'shell'
+            'fish': 'shell',
+            'dataviewjs': 'javascript',
+            'dataview': 'javascript'
         }
         
         normalized = language.lower().strip()
@@ -234,7 +236,7 @@ class ObsidianToNotionMigrator:
             # For mixed content, extract the text part and use it as rich_text
             # Then add the embedded files as children
             text_only = re.sub(r'!\[\[[^\]]+\]\]', '', text).strip()
-            rich_text = self._parse_rich_text(text_only, page_id_by_title) if text_only else []
+            rich_text = self._parse_rich_text(text_only, page_id_by_title, in_list_item=True) if text_only else []
             
             # Create children for embedded files
             children = []
@@ -260,7 +262,7 @@ class ObsidianToNotionMigrator:
             return result
         else:
             # No embeds, just rich text
-            return {"rich_text": self._parse_rich_text(text, page_id_by_title)}
+            return {"rich_text": self._parse_rich_text(text, page_id_by_title, in_list_item=True)}
     
     def _scan_vault(self) -> List[MarkdownFile]:
         """Scan vault directory for Markdown files and extract metadata"""
@@ -517,7 +519,7 @@ class ObsidianToNotionMigrator:
             "https://api.notion.com/v1/file_uploads",
             headers={
                 "Authorization": f"Bearer {self.config.notion_token}",
-                "Notion-Version": "2022-06-28",
+                "Notion-Version": "2026-03-11",
                 "Content-Type": "application/json"
             },
             json={
@@ -575,7 +577,7 @@ class ObsidianToNotionMigrator:
                 "https://api.notion.com/v1/file_uploads",
                 headers={
                     "Authorization": f"Bearer {self.config.notion_token}",
-                    "Notion-Version": "2022-06-28",
+                    "Notion-Version": "2026-03-11",
                     "Content-Type": "application/json"
                 },
                 json={
@@ -644,7 +646,7 @@ class ObsidianToNotionMigrator:
                 f"https://api.notion.com/v1/file_uploads/{file_upload_id}/complete",
                 headers={
                     "Authorization": f"Bearer {self.config.notion_token}",
-                    "Notion-Version": "2022-06-28",
+                    "Notion-Version": "2026-03-11",
                     "Content-Type": "application/json"
                 },
                 json={},
@@ -738,6 +740,13 @@ class ObsidianToNotionMigrator:
                 i += lines_consumed
                 continue
             
+            # Handle block math $$...$$
+            if line.startswith('$$'):
+                math_block, lines_consumed = self._parse_block_math(lines[i:])
+                blocks.append(math_block)
+                i += lines_consumed
+                continue
+            
             # Handle divider
             if line in ["---", "***", "___"]:
                 blocks.append({
@@ -764,6 +773,13 @@ class ObsidianToNotionMigrator:
             if line.startswith('>'):
                 blocks.append(self._create_quote_block(line, page_id_by_title))
                 i += 1
+                continue
+            
+            # Handle markdown tables
+            if line.strip().startswith('|'):
+                table_blocks, lines_consumed = self._parse_table(lines[i:], page_id_by_title)
+                blocks.extend(table_blocks)
+                i += lines_consumed
                 continue
             
             # Handle file embeds
@@ -807,6 +823,109 @@ class ObsidianToNotionMigrator:
                 "language": self._normalize_code_language(language)
             }
         }, lines_consumed
+    
+    def _parse_block_math(self, lines: List[str]) -> Tuple[Dict, int]:
+        """Parse a block math $$...$$ and return the block and number of lines consumed"""
+        math_lines = []
+        lines_consumed = 1
+        
+        for i in range(1, len(lines)):
+            if lines[i].strip().startswith('$$'):
+                lines_consumed = i + 1
+                break
+            math_lines.append(lines[i])
+        
+        math_content = '\n'.join(math_lines)
+        
+        return {
+            "type": "equation",
+            "equation": {
+                "caption": [],
+                "expression": math_content
+            }
+        }, lines_consumed
+    
+    def _parse_table(self, lines: List[str], page_id_by_title: Optional[Dict[str, str]] = None) -> Tuple[List[Dict], int]:
+        """Parse a markdown table and return table blocks"""
+        if page_id_by_title is None:
+            page_id_by_title = {}
+        
+        table_blocks = []
+        lines_consumed = 0
+        i = 0
+        
+        # Skip if first line is not a table row
+        if not lines[0].strip().startswith('|'):
+            return [], 0
+        
+        # Parse header row
+        header_row = lines[0].strip()
+        headers = [cell.strip() for cell in header_row.split('|')[1:-1]]
+        num_columns = len(headers)
+        
+        if num_columns == 0:
+            return [], 0
+        
+        # Skip separator row (e.g., |---|---|)
+        i = 1
+        if i < len(lines) and re.match(r'^\|[\s\-:|]+\|$', lines[i].strip()):
+            i += 1
+        
+        # Collect data rows
+        rows = []
+        while i < len(lines):
+            row = lines[i].strip()
+            if not row.startswith('|'):
+                break
+            
+            cells = [cell.strip() for cell in row.split('|')[1:-1]]
+            if len(cells) == num_columns:
+                rows.append(cells)
+            i += 1
+        
+        lines_consumed = i
+        
+        # Create table block with children (table_row blocks)
+        table_block = {
+            "type": "table",
+            "table": {
+                "table_width": num_columns,
+                "has_column_header": True,
+                "has_row_header": False,
+                "children": []
+            }
+        }
+        
+        # Add header row as a table_row
+        header_row_block = {
+            "type": "table_row",
+            "table_row": {
+                "cells": []
+            }
+        }
+        for header_text in headers:
+            header_row_block["table_row"]["cells"].append({
+                "rich_text": self._parse_rich_text(header_text, page_id_by_title)
+            })
+        table_block["table"]["children"].append(header_row_block)
+        
+        # Add data rows as table_row blocks
+        for row in rows:
+            row_block = {
+                "type": "table_row",
+                "table_row": {
+                    "cells": []
+                }
+            }
+            for cell_text in row:
+                row_block["table_row"]["cells"].append({
+                    "rich_text": self._parse_rich_text(cell_text, page_id_by_title)
+                })
+            table_block["table"]["children"].append(row_block)
+        
+        table_blocks.append(table_block)
+        
+        return table_blocks, lines_consumed
     
     def _parse_list(self, lines: List[str], asset_mapping: Dict[str, str], 
                    page_id_by_title: Optional[Dict[str, str]] = None) -> Tuple[List[Dict], int]:
@@ -1043,7 +1162,8 @@ class ObsidianToNotionMigrator:
             }
         }
     
-    def _parse_rich_text(self, text: str, page_id_by_title: Optional[Dict[str, str]] = None) -> List[Dict]:
+    def _parse_rich_text(self, text: str, page_id_by_title: Optional[Dict[str, str]] = None, 
+                         in_list_item: bool = False) -> List[Dict]:
         """Parse text and convert formatting to Notion rich text"""
         if page_id_by_title is None:
             page_id_by_title = {}
@@ -1074,8 +1194,15 @@ class ObsidianToNotionMigrator:
         wiki_link_pattern = r'\[\[([^\]|]+)(?:\|([^\]]+))?\]\]'
         for match in re.finditer(wiki_link_pattern, text):
             page_title = match.group(1).strip()
-            display_text = match.group(2).strip() if match.group(2) else page_title
+            alias = match.group(2)
+            display_text = alias.strip() if alias else page_title
             patterns.append((match.start(), match.end(), 'wiki_link', display_text, page_title))
+        
+        # Find inline math patterns $...$
+        inline_math_pattern = r'\$([^\$]+)\$'
+        for match in re.finditer(inline_math_pattern, text):
+            math_content = match.group(1)
+            patterns.append((match.start(), match.end(), 'inline_math', math_content))
         
         # Find bold patterns **text**
         for match in re.finditer(r'\*\*(.*?)\*\*', text):
@@ -1151,20 +1278,29 @@ class ObsidianToNotionMigrator:
                 page_title = pattern[4]
                 page_id = page_id_by_title.get(page_title)
                 
+                # Use Notion page mention - this creates a proper in-app link
                 if page_id:
                     rich_text.append({
                         "type": "mention",
                         "mention": {
                             "type": "page",
                             "page": {"id": page_id}
-                        },
-                        "text": {"content": display_text}
+                        }
                     })
                 else:
+                    # Page not found, use plain text
                     rich_text.append({
                         "type": "text",
                         "text": {"content": display_text}
                     })
+            elif pattern_type == 'inline_math':
+                math_content = pattern[3]
+                rich_text.append({
+                    "type": "equation",
+                    "equation": {
+                        "expression": math_content
+                    }
+                })
             
             current_pos = end
         
@@ -1372,16 +1508,21 @@ class ObsidianToNotionMigrator:
             self.logger.error(f"Failed to create placeholder for '{markdown_file.title}': {str(e)}")
             return None
     
-    def _update_page_with_content(self, page_id: str, blocks: List[Dict]) -> bool:
+    def _update_page_with_content(self, page_id: str, blocks: List[Dict], title: str = "") -> bool:
         """Update a page with content blocks"""
         try:
             block_chunks = [blocks[i:i+100] for i in range(0, len(blocks), 100)]
             
-            for chunk in block_chunks:
-                self.notion.blocks.children.append(
+            for chunk_idx, chunk in enumerate(block_chunks):
+                # Debug log the first block to see its structure
+                if chunk_idx == 0 and chunk:
+                    self.logger.debug(f"Page '{title}' first block: {json.dumps(chunk[0], indent=2)[:500]}")
+                
+                response = self.notion.blocks.children.append(
                     block_id=page_id,
                     children=chunk
                 )
+                self.logger.info(f"Added {len(chunk)} blocks to page {page_id}, response: {response.get('results', []) if hasattr(response, 'get') else 'OK'}")
                 time.sleep(DEFAULT_CONFIG['rate_limit_delay'])
             
             return True
@@ -1456,7 +1597,7 @@ class ObsidianToNotionMigrator:
                         blocks = self._markdown_to_notion_blocks(md_file.content, asset_mapping, page_id_by_title)
                         
                         if not self.config.dry_run:
-                            success = self._update_page_with_content(page_id, blocks)
+                            success = self._update_page_with_content(page_id, blocks, md_file.title)
                             if not success:
                                 self.failed_files.append(str(md_file.path))
                                 page_id = None
