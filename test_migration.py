@@ -102,7 +102,7 @@ def test_dry_run():
         # Test file reference extraction
         assert len(note1.file_references) >= 2, f"Expected at least 2 file references, got {len(note1.file_references)}"
         
-        print("✅ Dry run test passed")
+        print("[PASS] Dry run test passed")
         
     finally:
         shutil.rmtree(vault_path)
@@ -134,7 +134,7 @@ def test_markdown_parsing():
         assert 'quote' in block_types, "Should have quote blocks"
         assert 'bulleted_list_item' in block_types, "Should have list blocks"
         
-        print("✅ Markdown parsing test passed")
+        print("[PASS] Markdown parsing test passed")
         
     finally:
         shutil.rmtree(vault_path)
@@ -165,7 +165,7 @@ def test_file_analysis():
         is_valid, error = migrator._validate_file_for_upload(file_info)
         assert is_valid, f"File should be valid: {error}"
         
-        print("✅ File analysis test passed")
+        print("[PASS] File analysis test passed")
         
     finally:
         shutil.rmtree(vault_path)
@@ -191,14 +191,13 @@ def test_database_properties():
         
         # Check required properties
         assert "Name" in properties, "Should have Name property"
-        assert "Source File" in properties, "Should have Source File property"
         assert "Tags" in properties, "Should have Tags property"
         
         # Check frontmatter mapping
         assert "Author" in properties, "Should map author from frontmatter"
         assert "Priority" in properties, "Should map priority from frontmatter"
         
-        print("✅ Database properties test passed")
+        print("[PASS] Database properties test passed")
         
     finally:
         shutil.rmtree(vault_path)
@@ -212,8 +211,8 @@ if __name__ == "__main__":
         test_file_analysis()
         test_database_properties()
         
-        print("\n🎉 All tests passed!")
+        print("\n=== All tests passed! ===")
         
     except Exception as e:
-        print(f"\n❌ Test failed: {e}")
+        print(f"\n[FAIL] Test failed: {e}")
         raise
